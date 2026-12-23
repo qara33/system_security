@@ -40,6 +40,7 @@ use openssl::hash::MessageDigest;
 use openssl::pkey::{Id, PKey, Private};
 use openssl::rsa::Padding;
 use openssl::sign::{RsaPssSaltlen, Signer, Verifier};
+use rand::random;
 
 /// Marker prefix identifying a software-backed key blob. Distinct enough that it
 /// cannot collide with a hardware/wrapped KeyMint blob.
@@ -428,15 +429,19 @@ fn enforce_authorizations(
     }
 
     // Mirror the KeyMint MGF1 rule: an explicitly requested MGF1 digest must be authorized
-    // (and may not be NONE); an unspecified one defaults to SHA-1 with no further check.
+    // (and may not be NONE); an unspecified one defaults to SHA-1 and must also be allowed
+    // when the key restricts MGF1 digests.
     if padding == PaddingMode::RSA_OAEP {
+        let mgf_digests = collect_mgf_digests(authorizations);
         if let Some(mgf) = mgf1_explicit {
             if mgf == Digest::NONE {
                 return Err(ErrorCode::UNSUPPORTED_MGF_DIGEST);
             }
-            if !collect_mgf_digests(authorizations).contains(&mgf) {
+            if !mgf_digests.contains(&mgf) {
                 return Err(ErrorCode::INCOMPATIBLE_MGF_DIGEST);
             }
+        } else if !mgf_digests.is_empty() && !mgf_digests.contains(&Digest::SHA1) {
+            return Err(ErrorCode::INCOMPATIBLE_MGF_DIGEST);
         }
     }
 
@@ -462,14 +467,33 @@ pub fn begin_software_operation(
     }
 
     let mut digest = Digest::NONE;
+    let mut digest_set = false;
     let mut padding = PaddingMode::NONE;
+    let mut padding_set = false;
     let mut mgf1_explicit: Option<Digest> = None;
 
     for kp in params {
         match (&kp.tag, &kp.value) {
-            (&Tag::DIGEST, KeyParameterValue::Digest(d)) => digest = *d,
-            (&Tag::PADDING, KeyParameterValue::PaddingMode(p)) => padding = *p,
-            (&Tag::RSA_OAEP_MGF_DIGEST, KeyParameterValue::Digest(d)) => mgf1_explicit = Some(*d),
+            (&Tag::DIGEST, KeyParameterValue::Digest(d)) => {
+                if digest_set {
+                    return Err(ErrorCode::INVALID_ARGUMENT);
+                }
+                digest = *d;
+                digest_set = true;
+            }
+            (&Tag::PADDING, KeyParameterValue::PaddingMode(p)) => {
+                if padding_set {
+                    return Err(ErrorCode::INVALID_ARGUMENT);
+                }
+                padding = *p;
+                padding_set = true;
+            }
+            (&Tag::RSA_OAEP_MGF_DIGEST, KeyParameterValue::Digest(d)) => {
+                if mgf1_explicit.is_some() {
+                    return Err(ErrorCode::INVALID_ARGUMENT);
+                }
+                mgf1_explicit = Some(*d);
+            }
             _ => {}
         }
     }
@@ -491,5 +515,6 @@ pub fn begin_software_operation(
         }),
     };
     let binder = BnKeyMintOperation::new_binder(op, BinderFeatures::default());
-    Ok(BeginResult { challenge: 0, params: Vec::new(), operation: Some(binder) })
+    // Per-operation auth tokens are matched by challenge, so it must be unpredictable.
+    Ok(BeginResult { challenge: random(), params: Vec::new(), operation: Some(binder) })
 }

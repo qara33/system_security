@@ -27,31 +27,42 @@ use binder::binder_impl::IBinderInternal;
 use binder::{StatusCode, Strong};
 use log::{error, info, warn};
 use message_macro::source_location_msg;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Errors occurred during the interaction with Certificate Processor
 #[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
 #[error("Binder transaction error {0:?}")]
 pub struct Error(pub StatusCode);
 
-static CERT_PROCESSOR_FAILURE: AtomicBool = AtomicBool::new(false);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
-// Resolving the service through servicemanager on every call adds hundreds of
-// milliseconds to the RKP attestation path; cache the proxy and reuse it.
-static CERT_PROCESSOR: Mutex<Option<Strong<dyn IKeystoreCertificatePostProcessor>>> =
-    Mutex::new(None);
+struct CertProcessorState {
+    // Resolving the service through servicemanager on every call adds hundreds of
+    // milliseconds to the RKP attestation path; cache the proxy and reuse it.
+    proxy: Option<Strong<dyn IKeystoreCertificatePostProcessor>>,
+    connecting: bool,
+    retry_after: Option<Instant>,
+}
+
+static CERT_PROCESSOR_STATE: Mutex<CertProcessorState> = Mutex::new(CertProcessorState {
+    proxy: None,
+    connecting: false,
+    retry_after: None,
+});
+static CERT_PROCESSOR_CV: Condvar = Condvar::new();
 
 fn send_certificate_chain_to_processor(
     attestation_chain: CertificateChain,
+    caller_uid: u32,
 ) -> Result<CertificateChain> {
     let cert_processing_server = get_cert_processor()
         .context(source_location_msg!("While trying to connect to the post processor service."))?;
     cert_processing_server
-        .processKeystoreCertificates(&attestation_chain)
+        .processKeystoreCertificates(&attestation_chain, caller_uid as i32)
         .context(source_location_msg!("While trying to post process certificates."))
 }
 
@@ -60,6 +71,7 @@ fn send_certificate_chain_to_processor(
 pub fn process_certificate_chain(
     certificates: Vec<Certificate>,
     attestation_certs: Vec<u8>,
+    caller_uid: u32,
 ) -> Vec<Certificate> {
     // If no certificates are provided from keymint, return the original chain.
     if certificates.is_empty() {
@@ -92,7 +104,7 @@ pub fn process_certificate_chain(
         leafCertificate: leaf.clone(),
         remainingChain: remaining_chain,
     };
-    let result = send_certificate_chain_to_processor(attestation_chain);
+    let result = send_certificate_chain_to_processor(attestation_chain, caller_uid);
     match result {
         Ok(certificate_chain) => {
             info!("Post processing successful. Replacing certificates.");
@@ -132,24 +144,61 @@ pub fn generate_software_attestation(
 }
 
 fn get_cert_processor() -> Result<Strong<dyn IKeystoreCertificatePostProcessor>> {
-    let mut cached = CERT_PROCESSOR.lock().unwrap();
-    if let Some(proxy) = cached.as_ref() {
-        // The processor runs in system_server, which can restart on its own, so
-        // drop a dead proxy and re-resolve instead of failing every later call.
-        if proxy.as_binder().is_binder_alive() {
-            return Ok(proxy.clone());
+    {
+        let mut state = CERT_PROCESSOR_STATE.lock().unwrap();
+        loop {
+            if let Some(proxy) = state.proxy.as_ref() {
+                // The processor runs in system_server, which can restart on its own, so
+                // drop a dead proxy and re-resolve instead of failing every later call.
+                if proxy.as_binder().is_binder_alive() {
+                    return Ok(proxy.clone());
+                }
+                state.proxy = None;
+            }
+            if state.connecting {
+                let (next_state, wait_res) =
+                    CERT_PROCESSOR_CV.wait_timeout(state, CONNECT_TIMEOUT).unwrap();
+                state = next_state;
+                if let Some(proxy) = state.proxy.as_ref() {
+                    if proxy.as_binder().is_binder_alive() {
+                        return Ok(proxy.clone());
+                    }
+                    state.proxy = None;
+                }
+                if wait_res.timed_out() || state.connecting {
+                    return Err(Error(StatusCode::INVALID_OPERATION).into());
+                }
+                continue;
+            }
+            if let Some(retry_after) = state.retry_after {
+                if Instant::now() < retry_after {
+                    return Err(Error(StatusCode::INVALID_OPERATION).into());
+                }
+            }
+            state.connecting = true;
+            break;
         }
-        *cached = None;
     }
-    let proxy = connect_cert_processor()?;
-    *cached = Some(proxy.clone());
-    Ok(proxy)
+
+    let result = connect_cert_processor();
+    let mut state = CERT_PROCESSOR_STATE.lock().unwrap();
+    state.connecting = false;
+    match result {
+        Ok(proxy) => {
+            state.proxy = Some(proxy.clone());
+            state.retry_after = None;
+            CERT_PROCESSOR_CV.notify_all();
+            Ok(proxy)
+        }
+        Err(err) => {
+            state.retry_after = Some(Instant::now() + RETRY_BACKOFF);
+            CERT_PROCESSOR_CV.notify_all();
+            Err(err)
+        }
+    }
 }
 
 fn connect_cert_processor() -> Result<Strong<dyn IKeystoreCertificatePostProcessor>> {
-    if CERT_PROCESSOR_FAILURE.load(Ordering::Relaxed) {
-        return Err(Error(StatusCode::INVALID_OPERATION).into());
-    }
     let (sender, receiver) = mpsc::channel();
     let _t = thread::spawn(move || {
         // Use a dedicated trickystore service name rather than Google's
@@ -163,12 +212,10 @@ fn connect_cert_processor() -> Result<Strong<dyn IKeystoreCertificatePostProcess
         }
     });
 
-    match receiver.recv_timeout(Duration::from_secs(5)) {
+    match receiver.recv_timeout(CONNECT_TIMEOUT) {
         Ok(service_binder) => Ok(service_binder?),
         Err(e) => {
             error!("Timed out while connecting to post processor service: {e:#?}");
-            // Cert processor has failed. Retry only after reboot.
-            CERT_PROCESSOR_FAILURE.store(true, Ordering::Relaxed);
             Err(e.into())
         }
     }
